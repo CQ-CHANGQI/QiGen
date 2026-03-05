@@ -1,0 +1,186 @@
+import base64
+import io
+import os
+import asyncio
+from glob import glob
+from typing import List, Optional
+from contextlib import asynccontextmanager
+
+import torch
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from diffsynth.pipelines.qwen_image import QwenImagePipeline, ModelConfig
+# ----------------------------
+# Config
+# ----------------------------
+MODEL_DIR = os.getenv("QWEN_IMAGE_DIR", "/home/adt/models/Qwen-Image-2512")
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "8000"))
+
+# 推理计算用 BF16（按官方文档）
+COMPUTE_DTYPE = torch.bfloat16
+
+# 参数存储用 FP8（按官方文档）
+if not hasattr(torch, "float8_e4m3fn"):
+    raise RuntimeError("torch.float8_e4m3fn not found. Please upgrade torch.")
+PARAM_DTYPE = torch.float8_e4m3fn
+
+# 并发：单卡建议 1（避免峰值显存）
+MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "1"))
+GPU_SEM = asyncio.Semaphore(MAX_CONCURRENCY)
+
+pipe: Optional[QwenImagePipeline] = None
+
+class Txt2ImgRequest(BaseModel):
+    prompt: str = Field(..., description="positive prompt")
+    seed: int = 0
+    num_inference_steps: int = 40
+    negative_prompt: Optional[str] = ""
+    cfg_scale: Optional[float] = 1.0
+
+class ImgResponse(BaseModel):
+    image_base64: str
+
+def _must_exist(path: str):
+    if not os.path.exists(path):
+        raise RuntimeError(f"Path not found: {path}")
+
+def _glob_first(patterns: List[str]) -> List[str]:
+    for p in patterns:
+        hits = glob(p)
+        if hits:
+            return sorted(hits)
+    return []
+
+def _path_or_list(files: List[str]):
+    return files if len(files) > 1 else files[0]
+
+def _detect_local_weights():
+    transformer_files = _glob_first([
+        os.path.join(MODEL_DIR, "transformer", "diffusion_pytorch_model-*-of-*.safetensors"),
+        os.path.join(MODEL_DIR, "transformer", "diffusion_pytorch_model*.safetensors"),
+        os.path.join(MODEL_DIR, "transformer", "*.safetensors"),
+    ])
+    text_encoder_files = _glob_first([
+        os.path.join(MODEL_DIR, "text_encoder", "model-*-of-*.safetensors"),
+        os.path.join(MODEL_DIR, "text_encoder", "model*.safetensors"),
+        os.path.join(MODEL_DIR, "text_encoder", "*.safetensors"),
+    ])
+    vae_files = _glob_first([
+        os.path.join(MODEL_DIR, "vae", "diffusion_pytorch_model-*-of-*.safetensors"),
+        os.path.join(MODEL_DIR, "vae", "diffusion_pytorch_model*.safetensors"),
+        os.path.join(MODEL_DIR, "vae", "*.safetensors"),
+    ])
+    tokenizer_dir = os.path.join(MODEL_DIR, "tokenizer")
+
+    if not transformer_files:
+        raise RuntimeError("No transformer weights found under transformer/")
+    if not text_encoder_files:
+        raise RuntimeError("No text_encoder weights found under text_encoder/")
+    if not vae_files:
+        raise RuntimeError("No vae weights found under vae/")
+    _must_exist(tokenizer_dir)
+    return transformer_files, text_encoder_files, vae_files, tokenizer_dir
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Lifespan 启动钩子：按官方 FP8+CPU offload 配置加载模型
+    """
+    global pipe
+    _must_exist(MODEL_DIR)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available.")
+
+    # 小优化（不影响显存策略）
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    transformer_files, text_encoder_files, vae_files, tokenizer_dir = _detect_local_weights()
+
+    # ---- 官方 FP8 量化 + CPU Offload 配置（严格照你贴的文档）----
+    vram_config = {
+        "offload_dtype": PARAM_DTYPE,
+        "offload_device": "cpu",
+        "onload_dtype": PARAM_DTYPE,
+        "onload_device": "cuda",
+        "preparing_dtype": PARAM_DTYPE,
+        "preparing_device": "cuda",
+        "computation_dtype": COMPUTE_DTYPE,
+        "computation_device": "cuda",
+    }
+
+    print("[startup] Loading Qwen-Image-2512 with FP8 params + CPU offload + BF16 compute")
+    print("[startup] MODEL_DIR:", MODEL_DIR)
+    print("[startup] transformer shards:", len(transformer_files))
+    print("[startup] text_encoder shards:", len(text_encoder_files))
+    print("[startup] vae shards:", len(vae_files))
+
+    pipe = QwenImagePipeline.from_pretrained(
+        torch_dtype=COMPUTE_DTYPE,
+        device="cuda",
+        model_configs=[
+            ModelConfig(path=_path_or_list(transformer_files), **vram_config),
+            ModelConfig(path=_path_or_list(text_encoder_files), **vram_config),
+            ModelConfig(path=_path_or_list(vae_files), **vram_config),
+        ],
+        tokenizer_config=ModelConfig(path=tokenizer_dir),
+    )
+
+    free_b, total_b = torch.cuda.mem_get_info()
+    print(f"[startup] CUDA free: {free_b/1024**3:.2f} GB / total: {total_b/1024**3:.2f} GB")
+    print("[startup] Ready.")
+
+    yield
+    print("服务结束")
+
+
+app = FastAPI(
+    title="QiGen",
+    version="1.0",
+    lifespan=lifespan
+)
+
+@app.get("/health")
+def health():
+    free_b, total_b = torch.cuda.mem_get_info()
+    return {
+        "status": "ok",
+        "model_dir": MODEL_DIR,
+        "param_dtype": str(PARAM_DTYPE),
+        "compute_dtype": str(COMPUTE_DTYPE),
+        "cuda_mem_free_gb": round(free_b/1024**3, 2),
+        "cuda_mem_total_gb": round(total_b/1024**3, 2),
+        "max_concurrency": MAX_CONCURRENCY,
+    }
+
+@app.post("/v1/txt2img", response_model=ImgResponse)
+async def txt2img(req: Txt2ImgRequest):
+    if pipe is None:
+        raise HTTPException(500, "Pipeline not initialized")
+
+    async with GPU_SEM:
+        with torch.inference_mode():
+            # 尽量贴近官方最小参数：prompt/seed/steps
+            # 额外参数可能因版本差异报 TypeError，所以用 try/fallback
+            try:
+                image = pipe(
+                    req.prompt,
+                    seed=req.seed,
+                    num_inference_steps=req.num_inference_steps,
+                    negative_prompt=req.negative_prompt or "",
+                    cfg_scale=req.cfg_scale if req.cfg_scale is not None else 1.0,
+                )
+            except TypeError:
+                image = pipe(req.prompt, seed=req.seed, num_inference_steps=req.num_inference_steps)
+
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return ImgResponse(image_base64=base64.b64encode(buf.getvalue()).decode("utf-8"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("server:app", host=HOST, port=PORT, reload=False)
