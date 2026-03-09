@@ -28,12 +28,14 @@ $(pwd)/.venv/bin/python -m pip install -r requirements.txt
 
 ## 选择后端模型（启动时决定）
 
-服务通过环境变量 `ACTIVE_MODEL` 在启动时选择固定后端，运行期间不会按请求切换模型。
+服务通过环境变量 `DEFAULT_BACKEND` 在启动时选择默认后端；可选允许按请求 `model` 字段切换（受白名单控制）。
 
-- `ACTIVE_MODEL=flux2`：使用 FLUX.2
-- `ACTIVE_MODEL=qwen`：使用 Qwen-Image-2512
+- `DEFAULT_BACKEND=flux2`：默认使用 FLUX.2
+- `DEFAULT_BACKEND=qwen`：默认使用 Qwen-Image-2512
 
-请求体中的 `model` 字段仅为兼容保留，实际使用哪个模型以 `ACTIVE_MODEL` 为准。
+相关环境变量：
+- `ENABLED_BACKENDS`：允许的后端白名单（默认包含 `flux2,qwen`）
+- `ALLOW_REQUEST_MODEL`：是否允许请求里用 `model` 选择后端（默认 true；不在白名单则回退默认后端）
 
 ## 启动服务
 
@@ -42,7 +44,7 @@ $(pwd)/.venv/bin/python -m pip install -r requirements.txt
 默认本地路径：`/path/to/models/FLUX.2-dev-bnb-4bit`（可通过 `FLUX2_REPO_ID` 覆盖）。
 
 ```bash
-ACTIVE_MODEL=flux2 \
+DEFAULT_BACKEND=flux2 \
 FLUX2_REPO_ID=/path/to/models/FLUX.2-dev-bnb-4bit \
 FLUX2_LOCAL_FILES_ONLY=true \
 $(pwd)/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000
@@ -53,10 +55,28 @@ $(pwd)/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000
 - `FLUX2_LOCAL_FILES_ONLY`：是否强制离线加载（默认 true）
 - `FLUX2_DEVICE`：随机数生成器使用的 device（默认 `cuda:0`）
 
+### 启动 FLUX.2（远程 text-encoder，使用 prompt_embeds）
+
+当你希望把 text-encoder 放到远端服务时，可启用远程编码器模式。此模式会用远端返回的 `prompt_embeds` 调用 pipeline。
+
+说明：
+- 需要提供 `HF_TOKEN`（或 `HUGGINGFACE_HUB_TOKEN`）。
+- 远程端点如果处于 paused/不可用状态，请切回本地 text-encoder 模式（关闭开关即可）。
+
+```bash
+DEFAULT_BACKEND=flux2 \
+FLUX2_REPO_ID=/path/to/models/FLUX.2-dev-bnb-4bit \
+FLUX2_LOCAL_FILES_ONLY=true \
+FLUX2_REMOTE_TEXT_ENCODER_ENABLED=true \
+FLUX2_REMOTE_TEXT_ENCODER_URL=https://remote-text-encoder-flux-2.huggingface.co/predict \
+HF_TOKEN=your_hf_token \
+$(pwd)/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
 ### 启动 Qwen-Image-2512
 
 ```bash
-ACTIVE_MODEL=qwen \
+DEFAULT_BACKEND=qwen \
 QWEN_IMAGE_DIR=/path/to/models/Qwen-Image-2512 \
 $(pwd)/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000
 ```

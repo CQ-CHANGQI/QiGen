@@ -60,6 +60,12 @@ class Settings(BaseSettings):  # type: ignore[misc]
     FLUX2_DEVICE: str = os.getenv("FLUX2_DEVICE", "cuda:0").strip()
     FLUX2_DTYPE: torch.dtype = torch.bfloat16
     FLUX2_LOCAL_FILES_ONLY: bool = _env_bool("FLUX2_LOCAL_FILES_ONLY", True)
+    FLUX2_REMOTE_TEXT_ENCODER_ENABLED: bool = _env_bool("FLUX2_REMOTE_TEXT_ENCODER_ENABLED", False)
+    FLUX2_REMOTE_TEXT_ENCODER_URL: str = os.getenv(
+        "FLUX2_REMOTE_TEXT_ENCODER_URL",
+        "https://remote-text-encoder-flux-2.huggingface.co/predict",
+    ).strip()
+    FLUX2_REMOTE_TIMEOUT_S: int = _env_int("FLUX2_REMOTE_TIMEOUT_S", 60)
 
 
 def validate_settings(settings: Settings) -> None:
